@@ -11,14 +11,22 @@ use ccusage_cli::Command;
 use ccusage_core::{Result, pricing};
 
 #[cfg(all(
-    any(target_os = "macos", all(target_os = "linux", target_env = "musl")),
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_env = "musl")
+    ),
     not(feature = "profiling")
 ))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(
-    any(target_os = "macos", all(target_os = "linux", target_env = "musl")),
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", target_env = "musl")
+    ),
     feature = "profiling"
 ))]
 const _: Option<mimalloc::MiMalloc> = None;
