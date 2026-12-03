@@ -152,6 +152,7 @@ pub fn any_file_matching(
 }
 
 pub fn dir_entries(dir: &Path, diagnostics: &Diagnostics) -> Vec<(PathBuf, fs::FileType)> {
+    let _span = ccusage_core::profiler::span("walk.dir_entries");
     ccusage_core::profiler::count("io.read_dir", 1);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,

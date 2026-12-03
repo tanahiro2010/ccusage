@@ -221,6 +221,7 @@ fn read_files_since<T: Send>(
         };
     }
 
+    let _span = ccusage_core::profiler::span("claude.session_groups");
     let mut sessions = SessionGroups::default();
     let groups = discovered
         .into_iter()
