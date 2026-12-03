@@ -349,6 +349,9 @@ impl StaleProbe {
 
     // NOTE(2026-11-21, #2431): On a recent `--since` most files are stale, and each stale file is opened for its tail anyway. Taking the mtime from the open handle saves a path lookup per stale file, and session grouping's first recorded session is read from the same handle rather than from a second open.
     fn file(&mut self, path: &Path) -> (bool, Option<Option<String>>) {
+        if changed_before_without_opening(path, self.threshold) {
+            return (false, Some(None));
+        }
         ccusage_core::profiler::count("io.open", 1);
         let Ok(file) = File::open(path) else {
             return (true, None);
@@ -610,6 +613,31 @@ fn recorded_session_id(marker: &LinePrefilter, line: &[u8]) -> Option<String> {
     serde_json::from_slice::<SessionIdProbe>(line)
         .ok()?
         .session_id
+}
+
+// NOTE(2026-12-04): Defender scans a file on its first open for data, which dominated a cold `--since` run on windows-2025. Metadata comes from an open without data access, so a file created and last written before the threshold is pruned unscanned. This skips the tail check for restores that keep both times old, and groups the file by its path session only.
+#[cfg(windows)]
+fn changed_before_without_opening(path: &Path, threshold: i64) -> bool {
+    ccusage_core::profiler::count("io.metadata.path", 1);
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let created = metadata.created().ok().and_then(|created| {
+        created
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()
+    });
+    created
+        .zip(modified_millis(&metadata))
+        .is_some_and(|(created, modified): (i64, i64)| created.max(modified) < threshold)
+}
+
+#[cfg(not(windows))]
+const fn changed_before_without_opening(_path: &Path, _threshold: i64) -> bool {
+    false
 }
 
 fn modified_millis(metadata: &fs::Metadata) -> Option<i64> {
