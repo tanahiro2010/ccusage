@@ -54,7 +54,7 @@ jobs:
           BASE_REF: ${{ inputs.base }}
         run: |
           set -euo pipefail
-          base="${BASE_REF:-$(git merge-base HEAD origin/main)}"
+          base="${BASE_REF:-f9ed77d81300a75a2b34f41f50ebe5cfdb1c5dc4}"
           echo "Baseline: $(git rev-parse --short "$base")  Candidate: $(git rev-parse --short HEAD)"
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
           build() {
