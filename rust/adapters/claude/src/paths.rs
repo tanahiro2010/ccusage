@@ -121,7 +121,7 @@ pub(crate) fn usage_file_order(left: &Path, right: &Path) -> std::cmp::Ordering 
 const MTIME_PRUNE_MARGIN_MS: i64 = MILLIS_PER_DAY;
 const TAIL_PROBE_BYTES: u64 = 16 * 1024;
 const PROBE_READ_LIMIT: u64 = 1024 * 1024;
-const RETAINED_PROBE_BYTES: usize = 64 * 1024;
+const RETAINED_PROBE_BYTES: usize = usize::MAX;
 const HEAD_PROBE_BYTES: u64 = 64 * 1024;
 const WALK_BACKLOG: usize = 1024;
 const WALK_BATCH: usize = 64;
