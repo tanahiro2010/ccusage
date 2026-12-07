@@ -501,20 +501,18 @@ jobs:
             }
             $global:LASTEXITCODE = 0
           }
-      - name: Compare under Defender real-time scanning
+      - name: Compare Windows I/O variants
         shell: pwsh
         env:
           CCUSAGE_TELEMETRY_DISABLED: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $before = Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath, ExclusionProcess
-          "Defender before: $($before | ConvertTo-Json -Compress)" | Add-Content $env:GITHUB_STEP_SUMMARY
-          if ($before.ExclusionPath) { Remove-MpPreference -ExclusionPath $before.ExclusionPath }
-          if ($before.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $before.ExclusionProcess }
-          Set-MpPreference -DisableRealtimeMonitoring $false
-          Start-Sleep -Seconds 5
-          $status = Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, AMRunningMode
-          "Defender after: $($status | ConvertTo-Json -Compress)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          try {
+            $status = Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, AMRunningMode
+            "Windows protection status (read-only): $($status | ConvertTo-Json -Compress)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          } catch {
+            "Windows protection status is unavailable on this runner; this run is not a Defender-specific measurement." | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
           $base = Join-Path $env:RUNNER_TEMP 'ccusage-base.exe'
           $arguments = @('claude', 'daily', '--json', '--offline')
           $variants = [ordered]@{
@@ -560,7 +558,7 @@ jobs:
             $sorted = @($samples[$key] | Sort-Object)
             [pscustomobject]@{ binary = $key; median_ms = [math]::Round(($sorted[2] + $sorted[3]) / 2, 2); samples_ms = @($samples[$key]) }
           }
-          @([pscustomobject]@{ fixture = 'many-files-defender'; results = @($results) }) | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'defender-comparison.json')
+          @([pscustomobject]@{ fixture = 'many-files-windows-io'; results = @($results) }) | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'defender-comparison.json')
           Get-Content (Join-Path $env:RUNNER_TEMP 'defender-comparison.json') | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Compare --since pruning under Defender real-time scanning
         shell: pwsh
@@ -568,8 +566,12 @@ jobs:
           CCUSAGE_TELEMETRY_DISABLED: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $status = Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled
-          Write-Host "Defender: $($status | ConvertTo-Json -Compress)"
+          try {
+            $status = Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled, AMRunningMode
+            Write-Host "Windows protection status (read-only): $($status | ConvertTo-Json -Compress)"
+          } catch {
+            Write-Host 'Windows protection status unavailable; this run is not a Defender-specific measurement.'
+          }
           $variants = [ordered]@{
             base = Join-Path $env:RUNNER_TEMP 'ccusage-base.exe'
             since_prune = Join-Path $env:RUNNER_TEMP 'ccusage-since-prune.exe'

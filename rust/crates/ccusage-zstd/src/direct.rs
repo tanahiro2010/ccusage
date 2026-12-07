@@ -232,7 +232,7 @@ impl Direct {
         Ok(Self::with_context_and_stamp(file, capacity, context, stamp))
     }
 
-    #[cfg(feature = "windows-file-metadata-profile")]
+    #[cfg(all(feature = "windows-file-metadata-profile", target_os = "windows"))]
     pub(crate) fn new_with_metadata(
         file: File,
         capacity: usize,
