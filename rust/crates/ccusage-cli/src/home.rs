@@ -120,10 +120,10 @@ fn claude_config_dirs_from(
     {
         let mut dirs = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let dedupe = paths.len() > 1;
         for path in paths {
             let dir = normalize_claude_config_dir(path);
-            let identity = path_identity(&dir);
-            if seen.insert(identity) {
+            if !dedupe || seen.insert(path_identity(&dir)) {
                 dirs.push(dir);
             }
         }
@@ -323,5 +323,23 @@ mod tests {
             dirs(resolved),
             [PathBuf::from("~user/claude"), PathBuf::from("foo~/claude")]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_dirs_dedupe_symlinked_env_entries_only_when_listing_several() {
+        let root = std::env::temp_dir().join(format!("ccusage-claude-dirs-{}", std::process::id()));
+        let real = root.join("real");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let resolve = |value: String| dirs(claude_config_dirs_from(Some(value), None, None));
+
+        let both = resolve(format!("{},{}", real.display(), alias.display()));
+        let single = resolve(alias.display().to_string());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(both, [real]);
+        assert_eq!(single, [alias]);
     }
 }
