@@ -912,3 +912,55 @@ fn a_reader_sees_the_same_first_recorded_session_as_a_separate_scan() {
         assert_eq!(seen, super::first_recorded_session_id(&file), "{index}");
     }
 }
+
+#[test]
+fn judges_a_file_inside_the_head_probe_from_its_head() {
+    let fixture = fs_fixture!({ "projects/p/.keep": "" });
+    let old_line =
+        |text: &str| format!(r#"{{"timestamp":"2026-09-01T12:00:00Z","text":"{text}"}}"#) + "\n";
+    let session = "{\"sessionId\":\"parent\"}\n";
+    let in_window = format!("{}\n", record_at("2026-09-21T12:00:00Z"));
+    let undated = format!("{{\"text\":\"{}\"}}\n", "x".repeat(20 * 1024));
+    for (name, content, live) in [
+        (
+            "older",
+            format!(
+                "{session}{}{}",
+                old_line(&"x".repeat(30 * 1024)),
+                old_line("")
+            ),
+            false,
+        ),
+        (
+            "in-window-before-undated-tail",
+            format!(
+                "{session}{}{in_window}{undated}",
+                old_line(&"x".repeat(20 * 1024))
+            ),
+            true,
+        ),
+        (
+            "older-before-undated-tail",
+            format!(
+                "{session}{}{}{undated}",
+                old_line(&"x".repeat(20 * 1024)),
+                old_line("")
+            ),
+            false,
+        ),
+    ] {
+        assert!(
+            content.len() > 16 * 1024 + 1 && content.len() <= 64 * 1024,
+            "{name}"
+        );
+        let file = fixture.path(format!("projects/p/{name}.jsonl"));
+        std::fs::write(&file, &content).unwrap();
+        set_modified(&file, instant("2026-09-01T12:00:00Z"));
+        let mut probe = super::StaleProbe::new(instant("2026-09-19T00:00:00Z").millis());
+
+        let (probed_live, recorded_session, _) = probe.file(&file);
+
+        assert_eq!(probed_live, live, "{name}");
+        assert_eq!(recorded_session, Some(Some("parent".to_string())), "{name}");
+    }
+}

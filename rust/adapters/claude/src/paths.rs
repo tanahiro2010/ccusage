@@ -392,6 +392,7 @@ struct StaleProbe {
     session_marker: LinePrefilter,
     timestamp_key: Finder<'static>,
     escape: Finder<'static>,
+    head: Vec<u8>,
     tail: Vec<u8>,
     partial_line: Vec<u8>,
     escaped_lines: Vec<(usize, usize)>,
@@ -405,6 +406,7 @@ impl StaleProbe {
             session_marker: session_marker(),
             timestamp_key: Finder::new(br#""timestamp""#),
             escape: Finder::new(br"\u00"),
+            head: Vec::new(),
             tail: Vec::new(),
             partial_line: Vec::new(),
             escaped_lines: Vec::new(),
@@ -429,10 +431,12 @@ impl StaleProbe {
         let recorded_session = if in_one_window {
             None
         } else {
-            head_recorded_session_id(&self.session_marker, &file, len)
+            self.head_recorded_session_id(&file, len)
         };
+        // NOTE(2026-12-08): The head read holds a file of up to `HEAD_PROBE_BYTES` whole. Its tail windows are cut from that copy so the file is read once.
+        let whole_head = !in_one_window && self.head.len() as u64 == len;
         // NOTE(2026-11-20, #2376): A restored or imported transcript can keep an mtime older than its records. Pruning on mtime alone silently drops in-window usage, so the latest timestamp in the tail must also be stale.
-        let Some(live) = self.tail_reaches(&file, len) else {
+        let Some(live) = self.tail_reaches(&file, len, whole_head) else {
             return (true, None, None);
         };
         let recorded_session = if in_one_window {
@@ -443,8 +447,24 @@ impl StaleProbe {
         (live, recorded_session, None)
     }
 
+    // NOTE(2026-11-21, #2431): Grouping needs the first recorded session only when some file is live, and a file without one would be read to its end. Read a bounded head here; past that, leave it to the lazy `first_recorded_session_id`.
+    fn head_recorded_session_id(&mut self, file: &File, len: u64) -> Option<Option<String>> {
+        let read = usize::try_from(len.min(HEAD_PROBE_BYTES)).ok()?;
+        self.head.resize(read, 0);
+        if read_exact_at(file, &mut self.head, 0).is_err() {
+            self.head.clear();
+            return None;
+        }
+        if let Some(session_id) =
+            lines(&self.head).find_map(|line| recorded_session_id(&self.session_marker, line))
+        {
+            return Some(Some(session_id));
+        }
+        (len <= HEAD_PROBE_BYTES).then_some(None)
+    }
+
     // NOTE(2026-11-21, #2431): A tail without record timestamps proves nothing, and treating it as live revives the file's whole session group. Read further back until a record timestamp turns up; a file without any holds no dated usage. Reads stop growing at `PROBE_READ_LIMIT` so a large undated file doesn't pin its size in memory, and a line longer than that keeps the file unjudged.
-    fn tail_reaches(&mut self, file: &File, len: u64) -> Option<bool> {
+    fn tail_reaches(&mut self, file: &File, len: u64, whole_head: bool) -> Option<bool> {
         let mut end = len;
         let mut window = TAIL_PROBE_BYTES + 1;
         self.partial_line.clear();
@@ -452,7 +472,12 @@ impl StaleProbe {
             let start = end.saturating_sub(window);
             let read = usize::try_from(end - start).ok()?;
             self.tail.resize(read, 0);
-            read_exact_at(file, &mut self.tail, start).ok()?;
+            if whole_head {
+                let start = usize::try_from(start).ok()?;
+                self.tail.copy_from_slice(&self.head[start..start + read]);
+            } else {
+                read_exact_at(file, &mut self.tail, start).ok()?;
+            }
             self.tail.extend_from_slice(&self.partial_line);
             let (partial_end, whole_lines) = match memchr::memchr(b'\n', &self.tail) {
                 _ if start == 0 => (0, 0),
@@ -625,23 +650,6 @@ fn session_marker() -> LinePrefilter {
 
 fn first_recorded_session_id(path: &Path) -> Option<String> {
     recorded_session_id_in(&session_marker(), &File::open(path).ok()?)
-}
-
-// NOTE(2026-11-21, #2431): Grouping needs the first recorded session only when some file is live, and a file without one would be read to its end. Read a bounded head here; past that, leave it to the lazy `first_recorded_session_id`.
-fn head_recorded_session_id(
-    marker: &LinePrefilter,
-    file: &File,
-    len: u64,
-) -> Option<Option<String>> {
-    let mut lines = BufReader::new(io::Read::take(file, HEAD_PROBE_BYTES));
-    let mut line = Vec::new();
-    while lines.read_until(b'\n', &mut line).ok()? > 0 {
-        if let Some(session_id) = recorded_session_id(marker, &line) {
-            return Some(Some(session_id));
-        }
-        line.clear();
-    }
-    (len <= HEAD_PROBE_BYTES).then_some(None)
 }
 
 fn recorded_session_id_in(marker: &LinePrefilter, file: &File) -> Option<String> {
