@@ -838,3 +838,77 @@ fn reads_a_live_file_through_the_handle_its_probe_opened() {
     assert_eq!(split.kept, [(live, 1)]);
     assert_eq!(split.pruned, [stale]);
 }
+
+#[cfg(unix)]
+#[test]
+fn groups_a_live_file_by_the_session_its_reader_saw_first() {
+    let fixture = fs_fixture!({
+        "projects/p/session-y.jsonl": r#"{"sessionId":"session-y","timestamp":"2026-09-01T12:00:00Z"}"#,
+        "projects/p/session-x/subagents/agent-a.jsonl": "{\"type\":\"summary\"}\n{\"sessionId\" : \"session-y\"}\n{\"sessionId\":\"session-x\"}",
+    });
+    let parent = fixture.path("projects/p/session-y.jsonl");
+    let agent = fixture.path("projects/p/session-x/subagents/agent-a.jsonl");
+    set_modified(&parent, instant("2026-09-01T12:00:00Z"));
+    set_modified(&agent, instant("2026-09-21T12:00:00Z"));
+    let diagnostics = crate::Diagnostics::new("claude");
+
+    let split = super::read_files_since(
+        true,
+        super::prune_threshold(
+            &shared_since(Some("20260920")),
+            TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
+        ),
+        &[fixture.path("projects")],
+        |visit| [parent.clone(), agent.clone()].into_iter().for_each(visit),
+        |file, probed| {
+            crate::daily::read_claim_entries(file, probed, None, &diagnostics);
+            std::fs::remove_file(file).unwrap();
+        },
+    );
+
+    let kept = split
+        .kept
+        .into_iter()
+        .map(|(file, ())| file)
+        .collect::<Vec<_>>();
+    assert_eq!(kept, [agent, parent]);
+    assert!(split.pruned.is_empty());
+}
+
+#[test]
+fn a_reader_sees_the_same_first_recorded_session_as_a_separate_scan() {
+    let fixture = fs_fixture!({ "projects/p/.keep": "" });
+    let padding = format!(
+        r#"{{"type":"summary","text":"{}"}}"#,
+        "x".repeat(100 * 1024)
+    );
+    let contents = [
+        r#"{"sessionId":"parent"}"#.to_string(),
+        format!("{padding}\n{{\"sessionId\":  \"parent\"}}"),
+        r#"{"type":"summary"}"#.to_string(),
+        "{\"sessionId\":null}\n{\"sessionId\":\"b\"}".to_string(),
+        "{\"sessionId\":\"a\"\n{\"sessionId\":\"b\"}".to_string(),
+        "{\"sessionId\":\"c\"}\r\n".to_string(),
+        String::new(),
+    ];
+    for (index, content) in contents.iter().enumerate() {
+        let file = fixture.path(format!("projects/p/{index}.jsonl"));
+        std::fs::write(&file, content).unwrap();
+        let mut probed = super::Probed {
+            first_session: super::FirstSession::Wanted,
+            ..super::Probed::default()
+        };
+
+        crate::daily::read_claim_entries(
+            &file,
+            &mut probed,
+            None,
+            &crate::Diagnostics::new("claude"),
+        );
+
+        let super::FirstSession::Read(seen) = probed.first_session else {
+            panic!("{index}: the reader did not finish");
+        };
+        assert_eq!(seen, super::first_recorded_session_id(&file), "{index}");
+    }
+}

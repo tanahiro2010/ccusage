@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{LazyLock, Mutex, PoisonError, mpsc},
     thread,
     time::UNIX_EPOCH,
 };
@@ -137,6 +137,32 @@ pub(super) struct SinceFiles<T> {
 #[derive(Default)]
 pub(crate) struct Probed {
     pub(crate) file: Option<OpenFile>,
+    first_session: FirstSession,
+}
+
+#[derive(Default)]
+enum FirstSession {
+    #[default]
+    Unwanted,
+    Wanted,
+    Read(Option<String>),
+}
+
+impl Probed {
+    pub(crate) fn see_line(&mut self, line: &[u8]) {
+        static SESSION_MARKER: LazyLock<LinePrefilter> = LazyLock::new(session_marker);
+        if matches!(self.first_session, FirstSession::Wanted)
+            && let Some(session_id) = recorded_session_id(&SESSION_MARKER, line)
+        {
+            self.first_session = FirstSession::Read(Some(session_id));
+        }
+    }
+
+    pub(crate) fn read_through(&mut self) {
+        if matches!(self.first_session, FirstSession::Wanted) {
+            self.first_session = FirstSession::Read(None);
+        }
+    }
 }
 
 // NOTE(2026-09-25, #1794): Claude Code appends session JSONL, and a transcript can record a session ID different from its directory. Keep related transcripts together when pruning by mtime so a replay still has its parent.
@@ -203,12 +229,12 @@ fn read_files_since<T: Send>(
             pruned: Vec::new(),
         };
     };
-    // NOTE(2026-11-20, #2355): Stat'ing and probing from the parallel readers contends in the kernel. The walker checks each mtime and probes stale files before queuing; live files' session probes run serially after parsing.
+    // NOTE(2026-11-20, #2355): Stat'ing and probing from the parallel readers contends in the kernel. The walker checks each mtime and probes stale files before queuing; live files' first sessions come from their parse, and only a file no parse saw is read again serially.
     let mut discovered = Vec::new();
     let mut probe = StaleProbe::new(threshold);
     let held_files = Mutex::new(FxHashMap::<PathBuf, OpenFile>::default());
     let held = || held_files.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut kept = walk_beside(single_thread, discover, |files| {
+    let live = walk_beside(single_thread, discover, |files| {
         read_discovered_paths(
             single_thread,
             |visit| {
@@ -227,27 +253,45 @@ fn read_files_since<T: Send>(
                 });
             },
             |file| {
-                let opened = held().remove(file);
-                read(file, &mut Probed { file: opened })
+                let mut probed = Probed {
+                    file: held().remove(file),
+                    first_session: FirstSession::Wanted,
+                };
+                let read = read(file, &mut probed);
+                (read, probed.first_session)
             },
         )
     });
-    if kept.is_empty() || kept.len() == discovered.len() {
+    if live.is_empty() || live.len() == discovered.len() {
         return SinceFiles {
-            kept,
+            kept: live
+                .into_iter()
+                .map(|(file, (read, _))| (file, read))
+                .collect(),
             pruned: discovered
                 .into_iter()
                 .filter_map(|(file, live, _)| (!live).then_some(file))
                 .collect(),
         };
     }
+    let mut first_sessions = FxHashMap::default();
+    let mut kept = live
+        .into_iter()
+        .map(|(file, (read, first_session))| {
+            if let FirstSession::Read(first_session) = first_session {
+                first_sessions.insert(file.clone(), first_session);
+            }
+            (file, read)
+        })
+        .collect::<Vec<_>>();
 
     let mut sessions = SessionGroups::default();
     let groups = discovered
         .into_iter()
         .map(|(file, live, recorded_session)| {
-            let recorded_session =
-                recorded_session.unwrap_or_else(|| first_recorded_session_id(&file));
+            let recorded_session = recorded_session
+                .or_else(|| first_sessions.remove(&file))
+                .unwrap_or_else(|| first_recorded_session_id(&file));
             let group = sessions.file(&file, recorded_session.as_deref(), projects_roots);
             (file, live, group)
         })

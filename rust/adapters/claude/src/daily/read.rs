@@ -381,13 +381,14 @@ fn read_dedup_records<E>(
     let mut entries = Vec::new();
     let mut response_chains = ResponseChains::new(&path_session_id);
     let file = probed.file.take();
-    let _ = jsonl::read_opened(
+    let read = jsonl::read_opened(
         path,
         file,
         Some(diagnostics),
         READ_POLICY,
         |current, _, _| {
             let line = current.bytes();
+            probed.see_line(line);
             let Admitted {
                 record: mut data,
                 timestamp,
@@ -469,5 +470,8 @@ fn read_dedup_records<E>(
             ControlFlow::<()>::Continue(())
         },
     );
+    if read.is_ok() {
+        probed.read_through();
+    }
     entries
 }
