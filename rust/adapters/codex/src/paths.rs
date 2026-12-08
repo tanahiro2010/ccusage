@@ -162,17 +162,20 @@ impl CodexFileEligibility {
     }
 
     pub(super) fn contains_file(self, dir: &Path, file: &Path) -> bool {
-        self.contains(codex_file_date(dir, file), file_modified_millis(file))
+        self.contains(codex_file_date(dir, file), || file_modified_millis(file))
     }
 
-    fn contains(self, start_date: Option<Date>, modified_millis: Option<i64>) -> bool {
+    fn contains(
+        self,
+        start_date: Option<Date>,
+        modified_millis: impl FnOnce() -> Option<i64>,
+    ) -> bool {
         self.until_path_date
             .is_none_or(|until| start_date.is_none_or(|date| date <= until))
             && self.since_date.is_none_or(|since| {
                 start_date.is_some_and(|date| date >= since)
-                    || modified_millis.is_none_or(|modified| {
-                        self.since_millis
-                            .is_none_or(|since_millis| modified >= since_millis)
+                    || self.since_millis.is_none_or(|since_millis| {
+                        modified_millis().is_none_or(|modified| modified >= since_millis)
                     })
             })
     }
@@ -560,6 +563,36 @@ mod tests {
             filter_codex_usage_files(&archived_dir, std::slice::from_ref(&file), &shared),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn reads_the_mtime_only_when_the_path_date_cannot_decide() {
+        let shared = SharedArgs {
+            since: Some("20260131".parse().unwrap()),
+            until: Some("20260228".parse().unwrap()),
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            ..SharedArgs::default()
+        };
+        let eligibility = CodexFileEligibility::from_shared(&shared).unwrap();
+        let since = eligibility.since_millis.unwrap();
+        let date = |text: &str| Some(text.parse::<Date>().unwrap());
+        let cases = [
+            (date("2026-02-01"), Some(since - 1), true, 0),
+            (date("2026-03-02"), Some(since), false, 0),
+            (date("2026-01-30"), Some(since), true, 1),
+            (date("2026-01-30"), Some(since - 1), false, 1),
+            (None, Some(since), true, 1),
+            (None, Some(since - 1), false, 1),
+            (None, None, true, 1),
+        ];
+        for (start_date, modified, expected, stats) in cases {
+            let mut calls = 0;
+            let contained = eligibility.contains(start_date, || {
+                calls += 1;
+                modified
+            });
+            assert_eq!((contained, calls), (expected, stats), "{start_date:?}");
+        }
     }
 
     #[test]
