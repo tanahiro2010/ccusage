@@ -1,0 +1,154 @@
+name: WSL benchmark
+
+on:
+  push:
+    branches: ['perf/wsl-**']
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Baseline ref (defaults to the merge base with ccusage/ccusage main)
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: bench-wsl-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_REF: ${{ inputs.base }}
+
+jobs:
+  bench:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        wsl-version: ['2', '1']
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: ${{ matrix.wsl-version }}
+          additional-packages: build-essential curl hyperfine jq strace
+      - name: Resolve baseline
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE_REF" ]; then
+            git fetch --no-tags https://github.com/ccusage/ccusage.git main
+            base="$(git merge-base HEAD FETCH_HEAD)"
+          else
+            base="$(git rev-parse --verify "$BASE_REF^{commit}")"
+          fi
+          echo "Baseline: $(git rev-parse --short "$base")  Candidate: $(git rev-parse --short HEAD)"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          if git diff --quiet "$base" HEAD -- rust; then echo "SAME_RUST=1" >>"$GITHUB_ENV"; fi
+      - name: Build Windows binaries
+        run: |
+          set -euo pipefail
+          build() {
+            channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$1/rust-toolchain.toml")"
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+            RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --manifest-path "$1/rust/Cargo.toml" \
+              --release --locked --bin ccusage --features fetch-litellm-pricing
+            cp "$RUNNER_TEMP/target/release/ccusage.exe" "$RUNNER_TEMP/$2.exe"
+          }
+          build "$RUNNER_TEMP/base" base
+          if [ -n "${SAME_RUST:-}" ]; then cp "$RUNNER_TEMP/base.exe" "$RUNNER_TEMP/candidate.exe"; else build . candidate; fi
+      - name: Install hyperfine for Windows
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -OutFile "$env:RUNNER_TEMP\hyperfine.zip" https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-pc-windows-msvc.zip
+          Expand-Archive "$env:RUNNER_TEMP\hyperfine.zip" "$env:RUNNER_TEMP\hyperfine-zip"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hyperfine" | Out-Null
+          Get-ChildItem -Recurse "$env:RUNNER_TEMP\hyperfine-zip" -Filter hyperfine.exe | Copy-Item -Destination "$env:RUNNER_TEMP\hyperfine"
+      - name: Build Linux binaries inside WSL
+        shell: wsl-bash {0}
+        env:
+          WSLENV: RUNNER_TEMP/p:SAME_RUST
+        run: |
+          set -euo pipefail
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          mkdir -p /opt/bench
+          build() {
+            channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$1/rust-toolchain.toml")"
+            rustup toolchain install "$channel" --profile minimal
+            (cd "$1/rust" && RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR=/target cargo build --release --locked --bin ccusage --features fetch-litellm-pricing)
+            cp /target/release/ccusage "/opt/bench/$2"
+          }
+          build "$RUNNER_TEMP/base" base
+          if [ -n "${SAME_RUST:-}" ]; then cp /opt/bench/base /opt/bench/candidate; else build "$PWD" candidate; fi
+      - name: Generate fixtures
+        run: |
+          set -euo pipefail
+          node apps/ccusage/scripts/generate-large-fixture.ts --output-dir "$RUNNER_TEMP/mixed" --size-mib 256
+          node apps/ccusage/scripts/generate-large-fixture.ts \
+            --output-dir "$RUNNER_TEMP/many-files" --claude-shape many-small-files --size-mib 64
+          echo "many-files: $(find "$RUNNER_TEMP/many-files" -type f | wc -l) files, $(find "$RUNNER_TEMP/many-files" -type d | wc -l) dirs; mixed: $(find "$RUNNER_TEMP/mixed" -type f | wc -l) files"
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/fixtures.tar" mixed many-files
+      - name: Linux binary inside WSL
+        shell: wsl-bash {0}
+        env:
+          WSLENV: RUNNER_TEMP/p
+        run: |
+          set -euo pipefail
+          sed -i "s/\r$//" .github/scripts/wsl-bench.sh
+          mkdir -p /fx && tar -C /fx -xf "$RUNNER_TEMP/fixtures.tar"
+          uname -r; nproc; mount | grep -E ' /mnt/[cd] ' || true
+          export BENCH_OUT=/bench
+          since=(claude daily --json --offline --since 2026-09-22)
+          full=(claude daily --json --offline)
+          bench=.github/scripts/wsl-bench.sh
+          bash $bench ext4-many-files-daily /fx/many-files 10 "${full[@]}"
+          bash $bench ext4-many-files-since /fx/many-files 10 "${since[@]}"
+          bash $bench ext4-mixed-daily /fx/mixed 10 "${full[@]}"
+          bash $bench drvfs-many-files-daily "$RUNNER_TEMP/many-files" 5 "${full[@]}"
+          bash $bench drvfs-many-files-since "$RUNNER_TEMP/many-files" 5 "${since[@]}"
+          bash $bench drvfs-mixed-daily "$RUNNER_TEMP/mixed" 5 "${full[@]}"
+          bash $bench drvfs-many-files-daily-single-thread "$RUNNER_TEMP/many-files" 3 "${full[@]}" --single-thread
+          mkdir -p "$RUNNER_TEMP/bench" && cp -r /bench/. "$RUNNER_TEMP/bench/"
+      - name: Windows binary through \\wsl.localhost
+        shell: pwsh
+        run: |
+          $bench = '.github/scripts/wsl-bench-windows.ps1'
+          $share = '\\wsl.localhost\Ubuntu-24.04\fx'
+          $since = 'claude', 'daily', '--json', '--offline', '--since', '2026-09-22'
+          $full = 'claude', 'daily', '--json', '--offline'
+          & $bench -Name ntfs-many-files-daily -ClaudeDir "$env:RUNNER_TEMP\many-files" -Arguments $full
+          & $bench -Name ntfs-many-files-since -ClaudeDir "$env:RUNNER_TEMP\many-files" -Arguments $since
+          & $bench -Name unc-many-files-daily -ClaudeDir "$share\many-files" -Arguments $full -Runs 5
+          & $bench -Name unc-many-files-since -ClaudeDir "$share\many-files" -Arguments $since -Runs 5
+          & $bench -Name unc-mixed-daily -ClaudeDir "$share\mixed" -Arguments $full -Runs 5
+          & $bench -Name unc-many-files-daily-single-thread -ClaudeDir "$share\many-files" -Arguments ($full + '--single-thread') -Runs 3
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          "### WSL $env:WSL_VERSION`n| scenario | processors | base | candidate | change | syscalls |`n|---|---|---|---|---|---|" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:RUNNER_TEMP\bench\summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem "$env:RUNNER_TEMP\bench\*-strace.txt" | ForEach-Object { "== $($_.Name)"; Get-Content $_ | Select-Object -First 25 }
+        env:
+          WSL_VERSION: ${{ matrix.wsl-version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: wsl-bench-${{ matrix.wsl-version }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          retention-days: 7
