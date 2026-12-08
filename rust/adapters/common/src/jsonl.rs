@@ -250,7 +250,7 @@ fn read_with(
     };
     let local = staged.as_ref().or(diagnostics);
     let capacity = policy.capacity.max(1);
-    let mut reader = line_reader(capacity, input);
+    let mut reader = line_reader(capacity, input, opened.stamp.len());
     let mut index = 0;
     let failure = loop {
         match reader.next_line() {
@@ -294,7 +294,7 @@ fn read_with(
 }
 
 #[inline(never)]
-fn line_reader(capacity: usize, input: Input) -> Lines {
+fn line_reader(capacity: usize, input: Input, len: u64) -> Lines {
     let file = match input {
         Input::Plain(file) => file,
         Input::Zstd(reader) => return Lines::Zstd(reader),
@@ -302,7 +302,7 @@ fn line_reader(capacity: usize, input: Input) -> Lines {
     let mut buffer = LINE_BUFFER.take();
     // NOTE(2026-11-21, #2406): A long line grows the buffer, and the next file keeps that allocation. Each file still starts with the policy's read size, so a short probe reads only that much.
     buffer.resize(capacity, 0);
-    Lines::Plain(LineReader::with_buffer(buffer, file))
+    Lines::Plain(LineReader::with_buffer(buffer, file).with_len(len))
 }
 
 #[inline(never)]

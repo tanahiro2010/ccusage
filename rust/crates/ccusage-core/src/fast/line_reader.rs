@@ -9,6 +9,7 @@ pub struct LineReader<R> {
     scanned: usize,
     end: usize,
     eof: bool,
+    unread: Option<u64>,
 }
 
 impl<R: Read> LineReader<R> {
@@ -23,7 +24,15 @@ impl<R: Read> LineReader<R> {
             scanned: 0,
             end: 0,
             eof: false,
+            unread: None,
         }
+    }
+
+    /// Stops after a short read reaches `len` bytes ending in a newline, skipping the read that would only report end of input.
+    /// A partial final line, a full buffer, or a source that turns out longer still reads until end of input.
+    pub fn with_len(mut self, len: u64) -> Self {
+        self.unread = Some(len);
+        self
     }
 
     pub fn into_buffer(self) -> Vec<u8> {
@@ -75,6 +84,12 @@ impl<R: Read> LineReader<R> {
                 }
                 Ok(read) => {
                     self.end += read;
+                    self.unread = self
+                        .unread
+                        .and_then(|unread| unread.checked_sub(read as u64));
+                    self.eof = self.unread == Some(0)
+                        && self.end < self.buffer.len()
+                        && self.buffer[self.end - 1] == b'\n';
                     return Ok(());
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

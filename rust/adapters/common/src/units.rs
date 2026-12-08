@@ -49,6 +49,10 @@ impl FileStamp {
         }
     }
 
+    pub(crate) fn len(self) -> u64 {
+        self.len
+    }
+
     // NOTE(2026-11-20, #2252): A writer pausing between writes and a crash leave the same unchanged file. Only a change since the open shows that the writer is still active.
     #[cold]
     pub(crate) fn completion(self, path: &Path) -> Completion {
