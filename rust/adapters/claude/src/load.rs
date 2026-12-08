@@ -18,8 +18,8 @@ use jiff::tz::TimeZone as JiffTimeZone;
 use memchr::memmem;
 
 use super::{
-    claude_paths, containing_projects_root, daily, dedupe, extract_session_parts, projects_roots,
-    read_usage_files_since, visit_usage_files,
+    claude_paths, containing_projects_root, daily, dedupe, extract_session_parts, paths::Probed,
+    projects_roots, read_usage_files_since, visit_usage_files,
 };
 
 /// Loads every deduplicated Claude usage entry, regardless of `since`.
@@ -261,9 +261,10 @@ fn load_entries_with_mode(
     );
     let context = UsageLoadContext::new(shared);
     let projects_roots = projects_roots(&paths);
-    let read = |file: &PathBuf| {
+    let read = |file: &PathBuf, probed: &mut Probed| {
         read_usage_file_with_diagnostics(
             file,
+            probed,
             containing_projects_root(file, &projects_roots),
             context.window().timezone(),
             context.table_for_mode(mode),
@@ -300,7 +301,7 @@ fn load_entries_with_mode(
         let loaded_files = read_discovered_paths(
             shared.single_thread,
             |visit| visit_usage_files(&paths, project_filter, visit, diagnostics),
-            read,
+            |file| read(file, &mut Probed::default()),
         );
         debug_log(
             shared,
@@ -385,6 +386,7 @@ impl dedupe::DedupEntry for ClaudeEntry {
 
 pub(super) fn read_usage_file_with_diagnostics(
     path: &Path,
+    probed: &mut Probed,
     projects_root: Option<&Path>,
     tz: &JiffTimeZone,
     pricing: ccusage_core::cost::PriceTable<'_>,
@@ -395,6 +397,7 @@ pub(super) fn read_usage_file_with_diagnostics(
     let project_path: Arc<str> = Arc::from(project_path);
     daily::read_usage_file(
         path,
+        probed,
         projects_root,
         tz,
         pricing,

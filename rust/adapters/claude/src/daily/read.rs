@@ -19,7 +19,7 @@ use crate::{
     dedupe::{DedupEntry, DedupKey, Request},
     fast::LinePrefilter,
     parse_ts_timestamp,
-    paths::extract_project,
+    paths::{Probed, extract_project},
     pricing::PricingHandle,
 };
 
@@ -97,6 +97,7 @@ pub(super) fn admit<'a>(json: &'a JsonText<'a>) -> std::result::Result<Admitted<
 
 pub(super) fn read_daily_usage_file_with_diagnostics(
     path: &Path,
+    probed: &mut Probed,
     projects_root: Option<&Path>,
     tz: &JiffTimeZone,
     pricing: PriceTable<'_>,
@@ -105,6 +106,7 @@ pub(super) fn read_daily_usage_file_with_diagnostics(
     let mut models = DisplayModels::default();
     read_usage_file(
         path,
+        probed,
         projects_root,
         tz,
         pricing,
@@ -156,6 +158,7 @@ impl FilePricing<'_> {
 
 pub(crate) fn read_usage_file<E>(
     path: &Path,
+    probed: &mut Probed,
     projects_root: Option<&Path>,
     tz: &JiffTimeZone,
     pricing: PriceTable<'_>,
@@ -169,6 +172,7 @@ pub(crate) fn read_usage_file<E>(
     };
     read_dedup_records(
         path,
+        probed,
         projects_root,
         diagnostics,
         |key, admitted, line, entries| {
@@ -295,11 +299,13 @@ impl DedupEntry for ClaimEntry {
 
 pub(crate) fn read_claim_entries(
     path: &Path,
+    probed: &mut Probed,
     projects_root: Option<&Path>,
     diagnostics: &Diagnostics,
 ) -> Vec<ClaimEntry> {
     read_dedup_records(
         path,
+        probed,
         projects_root,
         diagnostics,
         |key, admitted, _, entries| {
@@ -364,6 +370,7 @@ pub(crate) fn find_mirror_sessions(
 
 fn read_dedup_records<E>(
     path: &Path,
+    probed: &mut Probed,
     projects_root: Option<&Path>,
     diagnostics: &Diagnostics,
     mut build: impl FnMut(DedupKey, Admitted<'_>, &[u8], &mut Vec<E>),
@@ -373,87 +380,94 @@ fn read_dedup_records<E>(
     let mut recorded_session_id = Arc::clone(&path_session_id);
     let mut entries = Vec::new();
     let mut response_chains = ResponseChains::new(&path_session_id);
-    let _ = jsonl::read(path, Some(diagnostics), READ_POLICY, |current, _, _| {
-        let line = current.bytes();
-        let Admitted {
-            record: mut data,
-            timestamp,
-            advisors,
-        } = match admit(current.json()) {
-            Ok(admitted) => admitted,
-            Err(Refusal::NotUsage) => {
-                if response_chains.is_tracking() {
-                    response_chains.link(line, false, !current.unterminated());
+    let file = probed.file.take();
+    let _ = jsonl::read_opened(
+        path,
+        file,
+        Some(diagnostics),
+        READ_POLICY,
+        |current, _, _| {
+            let line = current.bytes();
+            let Admitted {
+                record: mut data,
+                timestamp,
+                advisors,
+            } = match admit(current.json()) {
+                Ok(admitted) => admitted,
+                Err(Refusal::NotUsage) => {
+                    if response_chains.is_tracking() {
+                        response_chains.link(line, false, !current.unterminated());
+                    }
+                    return ControlFlow::Continue(());
                 }
-                return ControlFlow::Continue(());
-            }
-            Err(Refusal::Rejected(Rejection::NullContract)) => {
-                return ControlFlow::Continue(());
-            }
-            Err(Refusal::Rejected(Rejection::Malformed)) => {
-                if response_chains.is_tracking() {
-                    response_chains.link(line, true, !current.unterminated());
+                Err(Refusal::Rejected(Rejection::NullContract)) => {
+                    return ControlFlow::Continue(());
                 }
-                crate::diagnostics::rejected(path, current, diagnostics);
-                return ControlFlow::Continue(());
-            }
-            Err(Refusal::InvalidTimestamp) => {
-                crate::diagnostics::invalid_timestamp(path, current.index, diagnostics);
-                return ControlFlow::Continue(());
-            }
-            Err(Refusal::UnrepresentableUsage) => {
-                if response_chains.is_tracking() {
-                    response_chains.link(line, true, !current.unterminated());
+                Err(Refusal::Rejected(Rejection::Malformed)) => {
+                    if response_chains.is_tracking() {
+                        response_chains.link(line, true, !current.unterminated());
+                    }
+                    crate::diagnostics::rejected(path, current, diagnostics);
+                    return ControlFlow::Continue(());
                 }
+                Err(Refusal::InvalidTimestamp) => {
+                    crate::diagnostics::invalid_timestamp(path, current.index, diagnostics);
+                    return ControlFlow::Continue(());
+                }
+                Err(Refusal::UnrepresentableUsage) => {
+                    if response_chains.is_tracking() {
+                        response_chains.link(line, true, !current.unterminated());
+                    }
+                    diagnostics.record(ccusage_core::Skip::record(
+                        path,
+                        ccusage_core::Skip::line_number(current.index),
+                        ccusage_core::SkipKind::InvalidData,
+                        "Claude token counts exceed the u64 range",
+                    ));
+                    return ControlFlow::Continue(());
+                }
+            };
+            for _ in 0..advisors.malformed {
                 diagnostics.record(ccusage_core::Skip::record(
                     path,
                     ccusage_core::Skip::line_number(current.index),
                     ccusage_core::SkipKind::InvalidData,
-                    "Claude token counts exceed the u64 range",
+                    "invalid advisor usage",
                 ));
-                return ControlFlow::Continue(());
             }
-        };
-        for _ in 0..advisors.malformed {
-            diagnostics.record(ccusage_core::Skip::record(
-                path,
-                ccusage_core::Skip::line_number(current.index),
-                ccusage_core::SkipKind::InvalidData,
-                "invalid advisor usage",
-            ));
-        }
-        let IteratedTokenUsage { usage, .. } = data.message.usage;
-        let session_id = if let Some(session_id) = data.session_id.as_deref() {
-            if recorded_session_id.as_ref() != session_id {
-                recorded_session_id = Arc::from(session_id);
-            }
-            Arc::clone(&recorded_session_id)
-        } else {
-            Arc::clone(&path_session_id)
-        };
-        let response = match (&data.request_id, &data.message.id) {
-            (None, Some(message_id)) => {
-                response_chains.response_key(line, &session_id, message_id, &usage)
-            }
-            _ => None,
-        };
-        let key = DedupKey {
-            timestamp,
-            session_id,
-            message_id: data.message.id.take().map(String::into_boxed_str),
-            request: Request::new(data.request_id.take(), response),
-        };
-        build(
-            key,
-            Admitted {
-                record: data,
+            let IteratedTokenUsage { usage, .. } = data.message.usage;
+            let session_id = if let Some(session_id) = data.session_id.as_deref() {
+                if recorded_session_id.as_ref() != session_id {
+                    recorded_session_id = Arc::from(session_id);
+                }
+                Arc::clone(&recorded_session_id)
+            } else {
+                Arc::clone(&path_session_id)
+            };
+            let response = match (&data.request_id, &data.message.id) {
+                (None, Some(message_id)) => {
+                    response_chains.response_key(line, &session_id, message_id, &usage)
+                }
+                _ => None,
+            };
+            let key = DedupKey {
                 timestamp,
-                advisors,
-            },
-            line,
-            &mut entries,
-        );
-        ControlFlow::<()>::Continue(())
-    });
+                session_id,
+                message_id: data.message.id.take().map(String::into_boxed_str),
+                request: Request::new(data.request_id.take(), response),
+            };
+            build(
+                key,
+                Admitted {
+                    record: data,
+                    timestamp,
+                    advisors,
+                },
+                line,
+                &mut entries,
+            );
+            ControlFlow::<()>::Continue(())
+        },
+    );
     entries
 }

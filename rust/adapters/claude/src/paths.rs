@@ -2,7 +2,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Mutex, PoisonError, mpsc},
     thread,
     time::UNIX_EPOCH,
 };
@@ -19,7 +19,9 @@ use crate::{
     parse_ts_timestamp, resolve_tz,
     usage_wire::Text,
 };
-use ccusage_adapter_common::{read_discovered_paths, visit_usage_files as visit_usage_files_in};
+use ccusage_adapter_common::{
+    jsonl::OpenFile, read_discovered_paths, visit_usage_files as visit_usage_files_in,
+};
 use ccusage_core::parallel::spawn_scoped_worker;
 
 pub(crate) fn claude_paths() -> Result<Vec<PathBuf>> {
@@ -124,10 +126,17 @@ const PROBE_READ_LIMIT: u64 = 1024 * 1024;
 const HEAD_PROBE_BYTES: u64 = 64 * 1024;
 const WALK_BACKLOG: usize = 1024;
 const WALK_BATCH: usize = 64;
+// NOTE(2026-12-08): A live file's probe handle stays open until a reader takes it, and macOS allows 256 descriptors by default. Live files queued past this many are reopened by their reader instead.
+const HELD_PROBE_FILES: usize = 64;
 
 pub(super) struct SinceFiles<T> {
     pub(super) kept: Vec<(PathBuf, T)>,
     pub(super) pruned: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+pub(crate) struct Probed {
+    pub(crate) file: Option<OpenFile>,
 }
 
 // NOTE(2026-09-25, #1794): Claude Code appends session JSONL, and a transcript can record a session ID different from its directory. Keep related transcripts together when pruning by mtime so a replay still has its parent.
@@ -137,7 +146,7 @@ pub(super) fn read_usage_files_since<T: Send>(
     diagnostics: &Diagnostics,
     shared: &SharedArgs,
     now: TimestampMs,
-    read: impl Fn(&PathBuf) -> T + Sync,
+    read: impl Fn(&PathBuf, &mut Probed) -> T + Sync,
 ) -> SinceFiles<T> {
     read_files_since(
         shared.single_thread,
@@ -171,7 +180,7 @@ pub(super) fn select_usage_files(
         threshold,
         roots,
         |visit| files.by_ref().for_each(visit),
-        |_| (),
+        |_, _| (),
     );
     (
         selected.kept.into_iter().map(|(file, ())| file).collect(),
@@ -184,30 +193,43 @@ fn read_files_since<T: Send>(
     threshold: Option<i64>,
     projects_roots: &[PathBuf],
     discover: impl FnMut(&mut dyn FnMut(PathBuf)) + Send,
-    read: impl Fn(&PathBuf) -> T + Sync,
+    read: impl Fn(&PathBuf, &mut Probed) -> T + Sync,
 ) -> SinceFiles<T> {
     let Some(threshold) = threshold else {
         return SinceFiles {
-            kept: read_discovered_paths(single_thread, discover, read),
+            kept: read_discovered_paths(single_thread, discover, |file| {
+                read(file, &mut Probed::default())
+            }),
             pruned: Vec::new(),
         };
     };
     // NOTE(2026-11-20, #2355): Stat'ing and probing from the parallel readers contends in the kernel. The walker checks each mtime and probes stale files before queuing; live files' session probes run serially after parsing.
     let mut discovered = Vec::new();
     let mut probe = StaleProbe::new(threshold);
+    let held_files = Mutex::new(FxHashMap::<PathBuf, OpenFile>::default());
+    let held = || held_files.lock().unwrap_or_else(PoisonError::into_inner);
     let mut kept = walk_beside(single_thread, discover, |files| {
         read_discovered_paths(
             single_thread,
             |visit| {
                 files(&mut |file| {
-                    let (live, recorded_session) = probe.file(&file);
+                    let (live, recorded_session, opened) = probe.file(&file);
                     if live {
+                        if let Some(opened) = opened {
+                            let mut held = held();
+                            if held.len() < HELD_PROBE_FILES {
+                                held.insert(file.clone(), opened);
+                            }
+                        }
                         visit(file.clone());
                     }
                     discovered.push((file, live, recorded_session));
                 });
             },
-            &read,
+            |file| {
+                let opened = held().remove(file);
+                read(file, &mut Probed { file: opened })
+            },
         )
     });
     if kept.is_empty() || kept.len() == discovered.len() {
@@ -243,7 +265,7 @@ fn read_files_since<T: Send>(
     kept.extend(read_discovered_paths(
         single_thread,
         |visit| revived.drain(..).for_each(|(file, _)| visit(file)),
-        read,
+        |file| read(file, &mut Probed::default()),
     ));
     SinceFiles {
         kept,
@@ -347,19 +369,17 @@ impl StaleProbe {
     }
 
     // NOTE(2026-11-21, #2431): On a recent `--since` most files are stale, and each stale file is opened for its tail anyway. Taking the mtime from the open handle saves a path lookup per stale file, and session grouping's first recorded session is read from the same handle rather than from a second open.
-    fn file(&mut self, path: &Path) -> (bool, Option<Option<String>>) {
+    fn file(&mut self, path: &Path) -> (bool, Option<Option<String>>, Option<OpenFile>) {
         let Ok(file) = File::open(path) else {
-            return (true, None);
+            return (true, None, None);
         };
-        let Some((modified, len)) = file
-            .metadata()
-            .ok()
-            .and_then(|metadata| Some((modified_millis(&metadata)?, metadata.len())))
-        else {
-            return (true, None);
+        let Ok(metadata) = file.metadata() else {
+            return (true, None, None);
         };
-        if modified >= self.threshold {
-            return (true, None);
+        let len = metadata.len();
+        match modified_millis(&metadata) {
+            Some(modified) if modified < self.threshold => {}
+            _ => return (true, None, Some(OpenFile::new(file, &metadata))),
         }
         let in_one_window = len <= TAIL_PROBE_BYTES + 1;
         let recorded_session = if in_one_window {
@@ -369,14 +389,14 @@ impl StaleProbe {
         };
         // NOTE(2026-11-20, #2376): A restored or imported transcript can keep an mtime older than its records. Pruning on mtime alone silently drops in-window usage, so the latest timestamp in the tail must also be stale.
         let Some(live) = self.tail_reaches(&file, len) else {
-            return (true, None);
+            return (true, None, None);
         };
         let recorded_session = if in_one_window {
             Some(lines(&self.tail).find_map(|line| recorded_session_id(&self.session_marker, line)))
         } else {
             recorded_session
         };
-        (live, recorded_session)
+        (live, recorded_session, None)
     }
 
     // NOTE(2026-11-21, #2431): A tail without record timestamps proves nothing, and treating it as live revives the file's whole session group. Read further back until a record timestamp turns up; a file without any holds no dated usage. Reads stop growing at `PROBE_READ_LIMIT` so a large undated file doesn't pin its size in memory, and a line longer than that keeps the file unjudged.

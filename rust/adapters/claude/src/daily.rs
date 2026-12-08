@@ -12,7 +12,7 @@ use super::{
     dedupe::{DedupKey, dedupe_files},
     main_thread_sessions,
     mirror_claims::read_claiming_files,
-    paths::{claude_paths, projects_roots, read_usage_files_since, visit_usage_files},
+    paths::{Probed, claude_paths, projects_roots, read_usage_files_since, visit_usage_files},
     read_discovered_paths,
 };
 
@@ -57,9 +57,10 @@ pub(super) fn load_daily_entries(
     let context = UsageLoadContext::new(shared);
     let projects_roots = projects_roots(&paths);
     let mut pruned = Vec::new();
-    let read = |file: &PathBuf| {
+    let read = |file: &PathBuf, probed: &mut Probed| {
         read_daily_usage_file_with_diagnostics(
             file,
+            probed,
             containing_projects_root(file, &projects_roots),
             context.window().timezone(),
             context.table(),
@@ -81,7 +82,7 @@ pub(super) fn load_daily_entries(
         read_discovered_paths(
             shared.single_thread,
             |visit| visit_usage_files(&paths, project_filter, visit, diagnostics),
-            read,
+            |file| read(file, &mut Probed::default()),
         )
     };
     Ok(finish_daily_files(shared, loaded_files, || {
@@ -98,6 +99,7 @@ pub(super) fn load_claiming_daily_entries(
     let loaded = read_claiming_files(shared, project, diagnostics, |file, root| {
         read_daily_usage_file_with_diagnostics(
             file,
+            &mut Probed::default(),
             root,
             context.window().timezone(),
             context.table(),

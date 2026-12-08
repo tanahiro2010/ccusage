@@ -98,6 +98,7 @@ impl Claude {
                             |file, root| {
                                 read_usage_file_with_diagnostics(
                                     file,
+                                    &mut crate::paths::Probed::default(),
                                     root,
                                     context.window().timezone(),
                                     context.table(),
@@ -323,6 +324,7 @@ mod diagnostic_tests {
             let projects_root = fixture.root().join("projects");
             let probe = crate::load::read_usage_file_with_diagnostics(
                 &main,
+                &mut crate::paths::Probed::default(),
                 Some(&projects_root),
                 ReportWindow::from_shared(&shared).timezone(),
                 ccusage_core::cost::PriceTable::Display,

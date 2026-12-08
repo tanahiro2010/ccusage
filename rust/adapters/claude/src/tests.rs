@@ -30,6 +30,7 @@ fn read_usage_file_with_diagnostics(
     LoadedFile {
         entries: super::load::read_usage_file_with_diagnostics(
             path,
+            &mut crate::paths::Probed::default(),
             crate::paths::fixture_projects_root(path).as_deref(),
             tz,
             pricing.map_or(ccusage_core::cost::PriceTable::Display, |map| {

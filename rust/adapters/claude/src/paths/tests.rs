@@ -21,7 +21,7 @@ fn split_files_before_since(files: Vec<PathBuf>, shared: &SharedArgs, now: Times
         super::prune_threshold(shared, now),
         &roots,
         |visit| files.iter().cloned().for_each(visit),
-        |file| file.clone(),
+        |file, _| file.clone(),
     );
     assert!(split.kept.iter().all(|(file, read)| file == read));
     Split {
@@ -655,7 +655,7 @@ fn keeps_the_probe_buffer_bounded_on_a_large_undated_file() {
     set_modified(&undated, instant("2026-09-01T12:00:00Z"));
     let mut probe = super::StaleProbe::new(instant("2026-09-19T00:00:00Z").millis());
 
-    let (live, _) = probe.file(&undated);
+    let (live, _, _) = probe.file(&undated);
 
     assert!(!live);
     let limit = usize::try_from(super::PROBE_READ_LIMIT).unwrap();
@@ -681,7 +681,9 @@ fn revives_a_stale_transcript_whose_recorded_session_follows_a_head_longer_than_
     set_modified(&live, instant("2026-09-21T12:00:00Z"));
     set_modified(&agent, instant("2026-09-01T12:00:00Z"));
     let mut probe = super::StaleProbe::new(instant("2026-09-19T00:00:00Z").millis());
-    assert_eq!(probe.file(&agent), (false, None));
+    let (agent_live, recorded_session, opened) = probe.file(&agent);
+    assert_eq!((agent_live, recorded_session), (false, None));
+    assert!(opened.is_none());
 
     let split = split_files_before_since(
         vec![live.clone(), agent.clone()],
@@ -724,7 +726,7 @@ fn reads_no_stale_session_group_for_a_transcript_whose_tail_has_no_timestamps() 
         ),
         &[fixture.path("projects")],
         |visit| files.iter().cloned().for_each(visit),
-        |file| parsed.lock().unwrap().push(file.clone()),
+        |file, _| parsed.lock().unwrap().push(file.clone()),
     );
 
     assert_eq!(parsed.into_inner().unwrap(), [files[0].clone()]);
@@ -804,4 +806,35 @@ fn walk_beside_hands_over_every_path_once_in_walk_order() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_a_live_file_through_the_handle_its_probe_opened() {
+    let fixture = fs_fixture!({
+        "projects/p/live.jsonl": r#"{"timestamp":"2026-09-21T12:00:00Z","sessionId":"live","requestId":"r","message":{"id":"m","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        "projects/p/stale.jsonl": record_at("2026-09-01T12:00:00Z"),
+    });
+    let live = fixture.path("projects/p/live.jsonl");
+    let stale = fixture.path("projects/p/stale.jsonl");
+    set_modified(&live, instant("2026-09-21T12:00:00Z"));
+    set_modified(&stale, instant("2026-09-01T12:00:00Z"));
+    let diagnostics = crate::Diagnostics::new("claude");
+
+    let split = super::read_files_since(
+        true,
+        super::prune_threshold(
+            &shared_since(Some("20260920")),
+            TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
+        ),
+        &[fixture.path("projects")],
+        |visit| [live.clone(), stale.clone()].into_iter().for_each(visit),
+        |file, probed| {
+            std::fs::remove_file(file).unwrap();
+            crate::daily::read_claim_entries(file, probed, None, &diagnostics).len()
+        },
+    );
+
+    assert_eq!(split.kept, [(live, 1)]);
+    assert_eq!(split.pruned, [stale]);
 }

@@ -12,7 +12,7 @@ use crate::{
     daily::{ClaimEntry, find_mirror_sessions, has_usage, read_claim_entries},
     dedupe::{DedupEntry, dedupe_files},
     main_thread_sessions,
-    paths::{extract_project, is_project_path_segment, select_usage_files},
+    paths::{Probed, extract_project, is_project_path_segment, select_usage_files},
     projects_roots, read_usage_files_since, retain_copied_entries, visit_usage_files,
 };
 
@@ -55,7 +55,15 @@ pub(super) fn read_claiming_files<E: DedupEntry + Send>(
                     .then(|| entries.iter().map(ClaimEntry::from_entry).collect());
                 (Some(entries), claims)
             } else {
-                (None, Some(read_claim_entries(file, root, diagnostics)))
+                (
+                    None,
+                    Some(read_claim_entries(
+                        file,
+                        &mut Probed::default(),
+                        root,
+                        diagnostics,
+                    )),
+                )
             }
         },
     );
@@ -93,8 +101,13 @@ pub(super) fn scan_windowed_sessions(
 ) -> Result<MainThreadSessions> {
     let paths = claude_paths()?;
     let roots = projects_roots(&paths);
-    let read = |file: &PathBuf| {
-        read_claim_entries(file, containing_projects_root(file, &roots), diagnostics)
+    let read = |file: &PathBuf, probed: &mut Probed| {
+        read_claim_entries(
+            file,
+            probed,
+            containing_projects_root(file, &roots),
+            diagnostics,
+        )
     };
     let files = if shared.since.is_some() {
         read_usage_files_since(
@@ -110,7 +123,7 @@ pub(super) fn scan_windowed_sessions(
         read_discovered_paths(
             shared.single_thread,
             |visit| visit_usage_files(&paths, None, visit, diagnostics),
-            read,
+            |file| read(file, &mut Probed::default()),
         )
     };
     Ok(windowed_sessions(files, shared))

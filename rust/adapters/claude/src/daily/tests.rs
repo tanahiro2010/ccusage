@@ -31,6 +31,7 @@ fn read_daily_usage_file(
 ) -> Vec<ClaudeEntry> {
     read_daily_usage_file_with_diagnostics(
         path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(path).as_deref(),
         tz,
         pricing.map_or(PriceTable::Display, |map| PriceTable::for_map(mode, map)),
@@ -211,6 +212,7 @@ fn detection_and_reports_keep_parent_usage_with_a_null_advisor() {
     let diagnostics = Diagnostics::new("claude");
     let loaded = super::read_daily_usage_file_with_diagnostics(
         &path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(&path).as_deref(),
         &JiffTimeZone::UTC,
         PriceTable::Display,
@@ -235,6 +237,7 @@ fn guards_only_the_advisor_iterations_it_reads() {
     let diagnostics = Diagnostics::new("claude");
     let loaded = super::read_daily_usage_file_with_diagnostics(
         &path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(&path).as_deref(),
         &JiffTimeZone::UTC,
         PriceTable::Display,
@@ -257,6 +260,7 @@ fn malformed_advisors_preserve_parent_and_valid_sibling_usage() {
     let diagnostics = Diagnostics::new("claude");
     let loaded = super::read_daily_usage_file_with_diagnostics(
         &path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(&path).as_deref(),
         &JiffTimeZone::UTC,
         PriceTable::Display,
@@ -281,6 +285,7 @@ fn unrepresentable_advisor_usage_is_diagnosed_and_dropped() {
     let path = fixture.path("projects/project-a/session-a.jsonl");
     let loaded = super::read_daily_usage_file_with_diagnostics(
         &path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(&path).as_deref(),
         &JiffTimeZone::UTC,
         PriceTable::Display,
@@ -309,6 +314,7 @@ fn irrelevant_outer_advisor_fields_do_not_reject_progress_usage() {
         let diagnostics = Diagnostics::new("claude");
         let loaded = super::read_daily_usage_file_with_diagnostics(
             &path,
+            &mut crate::paths::Probed::default(),
             crate::paths::fixture_projects_root(&path).as_deref(),
             &JiffTimeZone::UTC,
             PriceTable::Display,
@@ -330,6 +336,7 @@ fn records_a_malformed_advisor_iteration_as_invalid_data() {
     let diagnostics = Diagnostics::new("claude");
     let loaded = super::read_daily_usage_file_with_diagnostics(
         &path,
+        &mut crate::paths::Probed::default(),
         crate::paths::fixture_projects_root(&path).as_deref(),
         &JiffTimeZone::UTC,
         PriceTable::Display,

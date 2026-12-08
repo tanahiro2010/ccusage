@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -118,27 +118,48 @@ impl Opened<'_> {
     }
 }
 
+/// A unit the caller already opened, with the metadata read from that handle.
+pub struct OpenFile {
+    file: File,
+    stamp: FileStamp,
+}
+
+impl OpenFile {
+    pub fn new(file: File, metadata: &fs::Metadata) -> Self {
+        Self {
+            file,
+            stamp: FileStamp::of(metadata),
+        }
+    }
+
+    fn input(self, capacity: usize, compressed: bool) -> io::Result<(Input, FileStamp)> {
+        let input = if compressed {
+            Input::Zstd(ZstdLines::new(self.file, capacity)?)
+        } else {
+            Input::Plain(self.file)
+        };
+        Ok((input, self.stamp))
+    }
+}
+
 fn open_input(path: &Path, capacity: usize, compressed: bool) -> io::Result<(Input, FileStamp)> {
     let file = File::open(path)?;
-    let stamp = FileStamp::of(&file.metadata()?);
-    let input = if compressed {
-        Input::Zstd(ZstdLines::new(file, capacity)?)
-    } else {
-        Input::Plain(file)
-    };
-    Ok((input, stamp))
+    let metadata = file.metadata()?;
+    OpenFile::new(file, &metadata).input(capacity, compressed)
 }
 
 #[inline(never)]
 fn open<'a>(
     path: &'a Path,
+    file: Option<OpenFile>,
     policy: ReadPolicy,
     diagnostics: Option<&Diagnostics>,
 ) -> Result<(Input, Opened<'a>), UnitError> {
-    let (failure, error) = match (
-        open_input(path, policy.capacity, policy.compressed),
-        policy.retry_missing,
-    ) {
+    let input = match file {
+        Some(file) => file.input(policy.capacity, policy.compressed),
+        None => open_input(path, policy.capacity, policy.compressed),
+    };
+    let (failure, error) = match (input, policy.retry_missing) {
         (Ok((input, stamp)), _) => {
             return Ok((
                 input,
@@ -214,11 +235,23 @@ pub fn read<B>(
     path: &Path,
     diagnostics: Option<&Diagnostics>,
     policy: ReadPolicy,
+    visit: impl FnMut(Line<'_>, &Path, Option<&Diagnostics>) -> ControlFlow<B>,
+) -> Result<Option<B>, UnitError> {
+    read_opened(path, None, diagnostics, policy, visit)
+}
+
+/// Reads one JSONL unit like [`read`], from `file` when the caller already opened `path`.
+pub fn read_opened<B>(
+    path: &Path,
+    file: Option<OpenFile>,
+    diagnostics: Option<&Diagnostics>,
+    policy: ReadPolicy,
     mut visit: impl FnMut(Line<'_>, &Path, Option<&Diagnostics>) -> ControlFlow<B>,
 ) -> Result<Option<B>, UnitError> {
     let mut found = None;
     read_with(
         path,
+        file,
         diagnostics,
         policy,
         &mut |line, opened_path, local| {
@@ -238,11 +271,12 @@ type LineVisitor<'a> = dyn FnMut(Line<'_>, &Path, Option<&Diagnostics>) -> Contr
 #[inline(never)]
 fn read_with(
     path: &Path,
+    file: Option<OpenFile>,
     diagnostics: Option<&Diagnostics>,
     policy: ReadPolicy,
     visit: &mut LineVisitor<'_>,
 ) -> Result<(), UnitError> {
-    let (input, opened) = open(path, policy, diagnostics)?;
+    let (input, opened) = open(path, file, policy, diagnostics)?;
     let staged = if policy.stage_diagnostics {
         diagnostics.map(Diagnostics::isolated)
     } else {
@@ -669,6 +703,31 @@ mod tests {
 
         assert_eq!(lines, 1);
         assert!(super::LINE_BUFFER.take().capacity() <= 1 << 20);
+    }
+
+    #[test]
+    fn reading_an_open_file_does_not_reopen_its_path() {
+        let fixture = Fixture::new();
+        let path = fixture.write_file("opened.jsonl", "{}\n[]\n");
+        let file = std::fs::File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        let opened = super::OpenFile::new(file, &metadata);
+        let missing = fixture.path("missing.jsonl");
+        let mut lines = Vec::new();
+
+        super::read_opened(
+            &missing,
+            Some(opened),
+            None,
+            ReadPolicy::PLAIN,
+            |line, _, _| {
+                lines.push(line.bytes().to_vec());
+                ControlFlow::<()>::Continue(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(lines, [b"{}".to_vec(), b"[]".to_vec()]);
     }
 
     fn decode_fixture<T: DeserializeOwned>(

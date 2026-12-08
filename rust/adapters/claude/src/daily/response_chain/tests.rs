@@ -649,6 +649,7 @@ fn the_scanner_and_a_full_parse_place_generated_blocks_in_the_same_responses() {
         fixture.write_file("projects/project-a/session-a.jsonl", lines.join("\n"));
         let entries = read_daily_usage_file_with_diagnostics(
             &fixture.path("projects/project-a/session-a.jsonl"),
+            &mut crate::paths::Probed::default(),
             crate::paths::fixture_projects_root(
                 &fixture.path("projects/project-a/session-a.jsonl"),
             )
