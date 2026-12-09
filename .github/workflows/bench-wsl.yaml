@@ -101,7 +101,7 @@ jobs:
           node apps/ccusage/scripts/generate-large-fixture.ts \
             --output-dir "$RUNNER_TEMP/many-files" --claude-shape many-small-files --size-mib 64
           echo "many-files: $(find "$RUNNER_TEMP/many-files" -type f | wc -l) files, $(find "$RUNNER_TEMP/many-files" -type d | wc -l) dirs; mixed: $(find "$RUNNER_TEMP/mixed" -type f | wc -l) files"
-          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/fixtures.tar" mixed many-files
+          (cd "$RUNNER_TEMP" && tar -cf fixtures.tar mixed many-files)
       - name: Linux binary inside WSL
         shell: wsl-bash {0}
         env:
@@ -142,7 +142,7 @@ jobs:
         run: |
           "### WSL $env:WSL_VERSION`n| scenario | processors | base | candidate | change | syscalls |`n|---|---|---|---|---|---|" | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-Content "$env:RUNNER_TEMP\bench\summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
-          Get-ChildItem "$env:RUNNER_TEMP\bench\*-strace.txt" | ForEach-Object { "== $($_.Name)"; Get-Content $_ | Select-Object -First 25 }
+          Get-ChildItem "$env:RUNNER_TEMP\bench\*-strace.txt" -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_ | Select-Object -First 25 }
         env:
           WSL_VERSION: ${{ matrix.wsl-version }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
