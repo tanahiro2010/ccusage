@@ -3,6 +3,7 @@ use std::{
     fs,
     ops::ControlFlow,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use ccusage_core::{Diagnostics, Skip, SkipKind, cli::home::path_identity, fast::FxHashSet};
@@ -38,12 +39,17 @@ pub fn collect_files_matching(
     );
 }
 
-pub fn visit_usage_files(dir: &Path, visit: &mut dyn FnMut(PathBuf), diagnostics: &Diagnostics) {
-    let _ = visit_files_matching(
+/// Visits usage files with the modification time the walk already holds, if any.
+pub fn visit_listed_usage_files(
+    dir: &Path,
+    visit: &mut dyn FnMut(PathBuf, Option<SystemTime>),
+    diagnostics: &Diagnostics,
+) {
+    let _ = walk_files(
         dir,
         &|path| path.extension().is_some_and(|ext| ext == "jsonl"),
-        &mut |path| {
-            visit(path);
+        &mut |path, modified| {
+            visit(path, modified);
             ControlFlow::Continue(())
         },
         diagnostics,
@@ -54,6 +60,15 @@ pub fn visit_files_matching(
     dir: &Path,
     matches: &dyn Fn(&Path) -> bool,
     visit: &mut dyn FnMut(PathBuf) -> ControlFlow<()>,
+    diagnostics: &Diagnostics,
+) -> ControlFlow<()> {
+    walk_files(dir, matches, &mut |path, _| visit(path), diagnostics)
+}
+
+fn walk_files(
+    dir: &Path,
+    matches: &dyn Fn(&Path) -> bool,
+    visit: &mut dyn FnMut(PathBuf, Option<SystemTime>) -> ControlFlow<()>,
     diagnostics: &Diagnostics,
 ) -> ControlFlow<()> {
     let mut walk = FileWalk {
@@ -72,7 +87,7 @@ pub fn visit_files_matching(
 
 struct FileWalk<'a> {
     matches: &'a dyn Fn(&Path) -> bool,
-    visit: &'a mut dyn FnMut(PathBuf) -> ControlFlow<()>,
+    visit: &'a mut dyn FnMut(PathBuf, Option<SystemTime>) -> ControlFlow<()>,
     diagnostics: &'a Diagnostics,
     seen: FxHashSet<PathBuf>,
     links_after_ordinary_tree: VecDeque<PathBuf>,
@@ -83,14 +98,14 @@ impl FileWalk<'_> {
         if !self.seen.insert(identity.clone()) {
             return ControlFlow::Continue(());
         }
-        for (path, file_type) in dir_entries(dir, self.diagnostics) {
+        for (path, file_type, modified) in listed_entries(dir, self.diagnostics, listed_modified) {
             if file_type.is_symlink() {
                 self.links_after_ordinary_tree.push_back(path);
             } else if self.is_candidate(&path, file_type)
                 && let Some(name) = path.file_name()
             {
                 let identity = identity.join(name);
-                self.visit_entry(path, file_type, identity)?;
+                self.visit_entry(path, file_type, modified, identity)?;
             }
         }
         ControlFlow::Continue(())
@@ -119,7 +134,7 @@ impl FileWalk<'_> {
             ));
             return ControlFlow::Continue(());
         }
-        self.visit_entry(path, file_type, identity)
+        self.visit_entry(path, file_type, metadata.modified().ok(), identity)
     }
 
     fn is_candidate(&self, path: &Path, file_type: fs::FileType) -> bool {
@@ -130,12 +145,13 @@ impl FileWalk<'_> {
         &mut self,
         path: PathBuf,
         file_type: fs::FileType,
+        modified: Option<SystemTime>,
         identity: PathBuf,
     ) -> ControlFlow<()> {
         if file_type.is_dir() {
             self.visit_directory(&path, identity)
         } else if self.seen.insert(identity) {
-            (self.visit)(path)
+            (self.visit)(path, modified)
         } else {
             ControlFlow::Continue(())
         }
@@ -151,6 +167,26 @@ pub fn any_file_matching(
 }
 
 pub fn dir_entries(dir: &Path, diagnostics: &Diagnostics) -> Vec<(PathBuf, fs::FileType)> {
+    listed_entries(dir, diagnostics, |_, _| ())
+        .into_iter()
+        .map(|(path, file_type, ())| (path, file_type))
+        .collect()
+}
+
+// NOTE(2026-12-09): Windows fills a directory entry's metadata from the listing itself, so its mtime costs no request, while a Unix entry's metadata is another stat. Only the free one is taken.
+fn listed_modified(entry: &fs::DirEntry, file_type: fs::FileType) -> Option<SystemTime> {
+    if cfg!(windows) && file_type.is_file() {
+        entry.metadata().ok()?.modified().ok()
+    } else {
+        None
+    }
+}
+
+fn listed_entries<T>(
+    dir: &Path,
+    diagnostics: &Diagnostics,
+    listed: impl Fn(&fs::DirEntry, fs::FileType) -> T,
+) -> Vec<(PathBuf, fs::FileType, T)> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -176,7 +212,10 @@ pub fn dir_entries(dir: &Path, diagnostics: &Diagnostics) -> Vec<(PathBuf, fs::F
             };
             let path = entry.path();
             match entry.file_type() {
-                Ok(file_type) => Some((path, file_type)),
+                Ok(file_type) => {
+                    let listed = listed(&entry, file_type);
+                    Some((path, file_type, listed))
+                }
                 Err(_) => {
                     diagnostics.record(Skip::unit(
                         &path,

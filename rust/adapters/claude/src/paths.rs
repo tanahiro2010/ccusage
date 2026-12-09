@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, PoisonError, mpsc},
     thread,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::Deserialize;
@@ -20,7 +20,7 @@ use crate::{
     usage_wire::Text,
 };
 use ccusage_adapter_common::{
-    jsonl::OpenFile, read_discovered_paths, visit_usage_files as visit_usage_files_in,
+    jsonl::OpenFile, read_discovered_paths, visit_listed_usage_files as visit_usage_files_in,
 };
 use ccusage_core::parallel::spawn_scoped_worker;
 
@@ -67,12 +67,26 @@ pub(crate) fn visit_usage_files(
     visit: &mut dyn FnMut(PathBuf),
     diagnostics: &Diagnostics,
 ) {
+    visit_listed_usage_files(
+        paths,
+        project_filter,
+        &mut |file, _| visit(file),
+        diagnostics,
+    );
+}
+
+fn visit_listed_usage_files(
+    paths: &[PathBuf],
+    project_filter: Option<&str>,
+    visit: &mut dyn FnMut(PathBuf, Option<SystemTime>),
+    diagnostics: &Diagnostics,
+) {
     let roots = projects_roots(paths);
-    let mut filtered_visit = |file: PathBuf| {
+    let mut filtered_visit = |file: PathBuf, modified| {
         if project_filter.is_none_or(|filter| {
             extract_project(&file, containing_projects_root(&file, &roots)) == filter
         }) {
-            visit(file);
+            visit(file, modified);
         }
     };
     for projects_dir in &roots {
@@ -178,7 +192,7 @@ pub(super) fn read_usage_files_since<T: Send>(
         shared.single_thread,
         prune_threshold(shared, now),
         &projects_roots(paths),
-        |visit| visit_usage_files(paths, project_filter, visit, diagnostics),
+        |visit| visit_listed_usage_files(paths, project_filter, visit, diagnostics),
         read,
     )
 }
@@ -205,7 +219,7 @@ pub(super) fn select_usage_files(
         shared.single_thread,
         threshold,
         roots,
-        |visit| files.by_ref().for_each(visit),
+        |visit| files.by_ref().for_each(|file| visit(file, None)),
         |_, _| (),
     );
     (
@@ -218,14 +232,16 @@ fn read_files_since<T: Send>(
     single_thread: bool,
     threshold: Option<i64>,
     projects_roots: &[PathBuf],
-    discover: impl FnMut(&mut dyn FnMut(PathBuf)) + Send,
+    mut discover: impl FnMut(&mut dyn FnMut(PathBuf, Option<SystemTime>)) + Send,
     read: impl Fn(&PathBuf, &mut Probed) -> T + Sync,
 ) -> SinceFiles<T> {
     let Some(threshold) = threshold else {
         return SinceFiles {
-            kept: read_discovered_paths(single_thread, discover, |file| {
-                read(file, &mut Probed::default())
-            }),
+            kept: read_discovered_paths(
+                single_thread,
+                |visit| discover(&mut |file, _| visit(file)),
+                |file| read(file, &mut Probed::default()),
+            ),
             pruned: Vec::new(),
         };
     };
@@ -234,12 +250,19 @@ fn read_files_since<T: Send>(
     let mut probe = StaleProbe::new(threshold);
     let held_files = Mutex::new(FxHashMap::<PathBuf, OpenFile>::default());
     let held = || held_files.lock().unwrap_or_else(PoisonError::into_inner);
-    let live = walk_beside(single_thread, discover, |files| {
+    let walk = move |visit: &mut dyn FnMut((PathBuf, Option<SystemTime>))| {
+        discover(&mut |file, modified| visit((file, modified)));
+    };
+    let live = walk_beside(single_thread, walk, |files| {
         read_discovered_paths(
             single_thread,
             |visit| {
-                files(&mut |file| {
-                    let (live, recorded_session, opened) = probe.file(&file);
+                files(&mut |(file, modified)| {
+                    let (live, recorded_session, opened) = if listed_live(modified, threshold) {
+                        (true, None, None)
+                    } else {
+                        probe.file(&file)
+                    };
                     if live {
                         if let Some(opened) = opened {
                             let mut held = held();
@@ -318,16 +341,16 @@ fn read_files_since<T: Send>(
 }
 
 // NOTE(2026-11-21): Directory reads and stale-file probes are both blocking syscalls on one thread. Walking on its own thread overlaps them. Paths cross in batches because one wake-up per path cost macOS more than the overlap saved.
-fn walk_beside<R>(
+fn walk_beside<F: Send, R>(
     single_thread: bool,
-    mut discover: impl FnMut(&mut dyn FnMut(PathBuf)) + Send,
-    consume: impl FnOnce(&mut dyn FnMut(&mut dyn FnMut(PathBuf))) -> R,
+    mut discover: impl FnMut(&mut dyn FnMut(F)) + Send,
+    consume: impl FnOnce(&mut dyn FnMut(&mut dyn FnMut(F))) -> R,
 ) -> R {
     if single_thread {
         return consume(&mut discover);
     }
     thread::scope(|scope| {
-        let (sender, batches) = mpsc::sync_channel::<Vec<PathBuf>>(WALK_BACKLOG / WALK_BATCH);
+        let (sender, batches) = mpsc::sync_channel::<Vec<F>>(WALK_BACKLOG / WALK_BATCH);
         spawn_scoped_worker(scope, move || {
             let mut batch = Vec::with_capacity(WALK_BATCH);
             discover(&mut |file| {
@@ -679,11 +702,19 @@ fn recorded_session_id(marker: &LinePrefilter, line: &[u8]) -> Option<String> {
         .session_id
 }
 
+// NOTE(2026-12-09): A file the walk already lists as modified at or after the threshold is live whatever its tail holds, so it skips the probe's open and is opened once by its reader. An older or missing listed mtime proves nothing, and the probe checks the file's own mtime and tail as before.
+fn listed_live(listed: Option<SystemTime>, threshold: i64) -> bool {
+    listed
+        .and_then(millis_since_epoch)
+        .is_some_and(|modified| modified >= threshold)
+}
+
 fn modified_millis(metadata: &fs::Metadata) -> Option<i64> {
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
+    millis_since_epoch(metadata.modified().ok()?)
+}
+
+fn millis_since_epoch(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
         .ok()?
         .as_millis()
         .try_into()

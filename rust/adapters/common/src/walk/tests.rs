@@ -91,7 +91,7 @@ fn discovery_reads_multiple_links_to_the_same_target_once() {
     let diagnostics = ccusage_core::Diagnostics::new("test");
     let reads = crate::read_discovered_paths(
         true,
-        |visit| super::visit_usage_files(&root, visit, &diagnostics),
+        |visit| super::visit_listed_usage_files(&root, &mut |path, _| visit(path), &diagnostics),
         |path| std::fs::read_to_string(path).unwrap(),
     );
 
@@ -183,4 +183,42 @@ fn discovery_reports_failed_roots_without_losing_healthy_roots() {
 
     assert_eq!(files, [healthy]);
     assert_eq!(diagnostics.skipped(SkipKind::Unreadable), 1);
+}
+
+#[test]
+fn a_listed_mtime_comes_only_from_metadata_the_walk_already_holds() {
+    let fixture = Fixture::new();
+    let file = fixture.write_file("root/session.jsonl", "");
+    let diagnostics = ccusage_core::Diagnostics::new("test");
+    let mut visited = Vec::new();
+
+    super::visit_listed_usage_files(
+        &fixture.path("root"),
+        &mut |path, modified| visited.push((path, modified)),
+        &diagnostics,
+    );
+
+    let listed = cfg!(windows).then(|| std::fs::metadata(&file).unwrap().modified().unwrap());
+    assert_eq!(visited, [(file, listed)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_file_is_listed_with_its_target_mtime() {
+    let fixture = Fixture::new();
+    let target = fixture.write_file("transcript", "");
+    let root = fixture.create_dir_all("root");
+    let alias = root.join("session.jsonl");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let diagnostics = ccusage_core::Diagnostics::new("test");
+    let mut visited = Vec::new();
+
+    super::visit_listed_usage_files(
+        &root,
+        &mut |path, modified| visited.push((path, modified)),
+        &diagnostics,
+    );
+
+    let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+    assert_eq!(visited, [(alias, Some(modified))]);
 }

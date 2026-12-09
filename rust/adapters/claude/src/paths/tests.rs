@@ -20,7 +20,7 @@ fn split_files_before_since(files: Vec<PathBuf>, shared: &SharedArgs, now: Times
         shared.single_thread,
         super::prune_threshold(shared, now),
         &roots,
-        |visit| files.iter().cloned().for_each(visit),
+        |visit| files.iter().cloned().for_each(|file| visit(file, None)),
         |file, _| file.clone(),
     );
     assert!(split.kept.iter().all(|(file, read)| file == read));
@@ -725,7 +725,7 @@ fn reads_no_stale_session_group_for_a_transcript_whose_tail_has_no_timestamps() 
             TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
         ),
         &[fixture.path("projects")],
-        |visit| files.iter().cloned().for_each(visit),
+        |visit| files.iter().cloned().for_each(|file| visit(file, None)),
         |file, _| parsed.lock().unwrap().push(file.clone()),
     );
 
@@ -828,7 +828,11 @@ fn reads_a_live_file_through_the_handle_its_probe_opened() {
             TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
         ),
         &[fixture.path("projects")],
-        |visit| [live.clone(), stale.clone()].into_iter().for_each(visit),
+        |visit| {
+            [live.clone(), stale.clone()]
+                .into_iter()
+                .for_each(|file| visit(file, None))
+        },
         |file, probed| {
             std::fs::remove_file(file).unwrap();
             crate::daily::read_claim_entries(file, probed, None, &diagnostics).len()
@@ -859,7 +863,11 @@ fn groups_a_live_file_by_the_session_its_reader_saw_first() {
             TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
         ),
         &[fixture.path("projects")],
-        |visit| [parent.clone(), agent.clone()].into_iter().for_each(visit),
+        |visit| {
+            [parent.clone(), agent.clone()]
+                .into_iter()
+                .for_each(|file| visit(file, None))
+        },
         |file, probed| {
             crate::daily::read_claim_entries(file, probed, None, &diagnostics);
             std::fs::remove_file(file).unwrap();
@@ -963,4 +971,56 @@ fn judges_a_file_inside_the_head_probe_from_its_head() {
         assert_eq!(probed_live, live, "{name}");
         assert_eq!(recorded_session, Some(Some("parent".to_string())), "{name}");
     }
+}
+
+#[test]
+fn only_a_listed_mtime_at_or_after_the_threshold_settles_a_file_live() {
+    let threshold = instant("2026-09-19T00:00:00Z").millis();
+    let at = |millis: i64| {
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis.cast_unsigned()))
+    };
+
+    assert!(!super::listed_live(None, threshold));
+    assert!(!super::listed_live(at(threshold - 1), threshold));
+    assert!(super::listed_live(at(threshold), threshold));
+    assert!(super::listed_live(at(threshold + 1), threshold));
+    assert!(!super::listed_live(
+        std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(1)),
+        threshold
+    ));
+}
+
+#[test]
+fn a_listed_live_file_is_read_without_a_probe_and_a_listed_stale_one_is_probed() {
+    let fixture = fs_fixture!({
+        "projects/p/listed-live.jsonl": record_at("2026-09-01T12:00:00Z"),
+        "projects/p/listed-stale.jsonl": record_at("2026-09-21T12:00:00Z"),
+    });
+    let listed_live = fixture.path("projects/p/listed-live.jsonl");
+    let listed_stale = fixture.path("projects/p/listed-stale.jsonl");
+    set_modified(&listed_live, instant("2026-09-01T12:00:00Z"));
+    set_modified(&listed_stale, instant("2026-09-21T12:00:00Z"));
+    let listed = |at: &str| {
+        Some(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(instant(at).millis().cast_unsigned()),
+        )
+    };
+
+    let split = super::read_files_since(
+        true,
+        super::prune_threshold(
+            &shared_since(Some("20260920")),
+            TimestampMs::from_millis(instant("2026-09-24T00:00:00Z").millis()),
+        ),
+        &[fixture.path("projects")],
+        |visit| {
+            visit(listed_live.clone(), listed("2026-09-21T12:00:00Z"));
+            visit(listed_stale.clone(), listed("2026-09-01T12:00:00Z"));
+        },
+        |_, probed| probed.file.is_some(),
+    );
+
+    assert_eq!(split.kept, [(listed_live, false), (listed_stale, true)]);
+    assert!(split.pruned.is_empty());
 }
