@@ -31,8 +31,9 @@ $joined = $Arguments -join ' '
 if ($LASTEXITCODE -ne 0) { throw "hyperfine exited with $LASTEXITCODE" }
 
 $results = (Get-Content (Join-Path $out "$Name.json") | ConvertFrom-Json).results
-$base = [math]::Floor($results[0].mean * 1000)
-$candidate = [math]::Floor($results[1].mean * 1000)
+$mean = { param($result) [math]::Floor(($result.measurements.time_wall_clock.value | Measure-Object -Average).Average * 1000) }
+$base = & $mean $results[0]
+$candidate = & $mean $results[1]
 $line = "| $Name | $env:NUMBER_OF_PROCESSORS | $base ms | $candidate ms | $('{0:+0.0;-0.0}%' -f (($candidate - $base) / $base * 100)) | |"
 "BENCH $line"
 $line | Add-Content $env:GITHUB_STEP_SUMMARY
