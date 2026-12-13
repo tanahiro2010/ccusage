@@ -153,9 +153,10 @@ fn remote_devices_in(mountinfo: &str) -> Vec<Device> {
             let device = fields.nth(2)?;
             fields.find(|&field| field == "-")?;
             let fstype = fields.next()?;
+            // NOTE(2026-12-13): WSL1 mounts Windows drives as drvfs, which the kernel serves locally. Treating it as remote made 5,000 small files 9-19% slower there, while WSL2 mounts the same drives as 9p.
             let remote = matches!(
                 fstype,
-                "9p" | "drvfs" | "virtiofs" | "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "fuse"
+                "9p" | "virtiofs" | "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "fuse"
             ) || fstype.starts_with("fuse.");
             if !remote {
                 return None;

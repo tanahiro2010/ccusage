@@ -50,12 +50,11 @@ const WSL2_MOUNTINFO: &str = r"64 1 8:48 / / rw,relatime - ext4 /dev/sdd rw,disc
 ";
 
 #[test]
-fn wsl2_drive_mounts_are_remote() {
+fn wsl2_drive_mounts_are_remote_but_wsl1_drvfs_is_not() {
     let devices = remote_devices_in(WSL2_MOUNTINFO);
     assert_eq!(
         devices,
-        [(0, 57), (0, 66), (0, 78), (0, 79), (0, 81), (0, 80)]
-            .map(|(major, minor)| Device { major, minor })
+        [(0, 57), (0, 66), (0, 78), (0, 79), (0, 80)].map(|(major, minor)| Device { major, minor })
     );
 }
 
