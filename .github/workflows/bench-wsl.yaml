@@ -64,9 +64,9 @@ jobs:
           build() {
             channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$1/rust-toolchain.toml")"
             rustup toolchain install "$channel" --profile minimal --no-self-update
-            RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --manifest-path "$1/rust/Cargo.toml" \
+            RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --manifest-path "$1/rust/Cargo.toml" \
               --release --locked --bin ccusage --features fetch-litellm-pricing
-            cp "$RUNNER_TEMP/target/release/ccusage.exe" "$RUNNER_TEMP/$2.exe"
+            cp "$RUNNER_TEMP/target-$2/release/ccusage.exe" "$RUNNER_TEMP/$2.exe"
           }
           build "$RUNNER_TEMP/base" base
           if [ -n "${SAME_RUST:-}" ]; then cp "$RUNNER_TEMP/base.exe" "$RUNNER_TEMP/candidate.exe"; else build . candidate; fi
@@ -89,8 +89,8 @@ jobs:
           build() {
             channel="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$1/rust-toolchain.toml")"
             rustup toolchain install "$channel" --profile minimal
-            (cd "$1/rust" && RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR=/target cargo build --release --locked --bin ccusage --features fetch-litellm-pricing)
-            cp /target/release/ccusage "/opt/bench/$2"
+            (cd "$1/rust" && RUSTUP_TOOLCHAIN="$channel" CARGO_TARGET_DIR="/target-$2" cargo build --release --locked --bin ccusage --features fetch-litellm-pricing)
+            cp "/target-$2/release/ccusage" "/opt/bench/$2"
           }
           build "$RUNNER_TEMP/base" base
           if [ -n "${SAME_RUST:-}" ]; then cp /opt/bench/base /opt/bench/candidate; else build "$PWD" candidate; fi
