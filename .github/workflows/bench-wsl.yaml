@@ -122,6 +122,11 @@ jobs:
           bash $bench drvfs-many-files-since "$RUNNER_TEMP/many-files" 5 "${since[@]}"
           bash $bench drvfs-mixed-daily "$RUNNER_TEMP/mixed" 5 "${full[@]}"
           bash $bench drvfs-many-files-daily-single-thread "$RUNNER_TEMP/many-files" 3 "${full[@]}" --single-thread
+          native="CCUSAGE_IO_THREADS=$(nproc) CCUSAGE_WALK_THREADS=1 CCUSAGE_PROBE_THREADS=1"
+          BENCH_ENV="$native" bash $bench drvfs-many-files-daily-native-threads "$RUNNER_TEMP/many-files" 5 "${full[@]}"
+          BENCH_ENV="$native" bash $bench drvfs-many-files-since-native-threads "$RUNNER_TEMP/many-files" 5 "${since[@]}"
+          BENCH_ENV="CCUSAGE_IO_THREADS=8 CCUSAGE_WALK_THREADS=4 CCUSAGE_PROBE_THREADS=4" \
+            bash $bench drvfs-many-files-daily-8-readers "$RUNNER_TEMP/many-files" 5 "${full[@]}"
           mkdir -p "$RUNNER_TEMP/bench" && cp -r /bench/. "$RUNNER_TEMP/bench/"
       - name: Windows binary through \\wsl.localhost
         shell: pwsh
@@ -136,11 +141,14 @@ jobs:
           & $bench -Name unc-many-files-since -ClaudeDir "$share\many-files" -Arguments $since -Runs 5
           & $bench -Name unc-mixed-daily -ClaudeDir "$share\mixed" -Arguments $full -Runs 5
           & $bench -Name unc-many-files-daily-single-thread -ClaudeDir "$share\many-files" -Arguments ($full + '--single-thread') -Runs 3
+          $env:CCUSAGE_IO_THREADS = $env:NUMBER_OF_PROCESSORS; $env:CCUSAGE_WALK_THREADS = '1'; $env:CCUSAGE_PROBE_THREADS = '1'
+          & $bench -Name unc-many-files-daily-native-threads -ClaudeDir "$share\many-files" -Arguments $full -Runs 5
+          & $bench -Name unc-many-files-since-native-threads -ClaudeDir "$share\many-files" -Arguments $since -Runs 5
       - name: Summary
         if: always()
         shell: pwsh
         run: |
-          "### WSL $env:WSL_VERSION`n| scenario | processors | base | candidate | change | syscalls |`n|---|---|---|---|---|---|" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "### WSL $env:WSL_VERSION`n| scenario | processors | base | candidate | change | syscalls | threads |`n|---|---|---|---|---|---|---|" | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-Content "$env:RUNNER_TEMP\bench\summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-ChildItem "$env:RUNNER_TEMP\bench\*-strace.txt" -ErrorAction SilentlyContinue | ForEach-Object { "== $($_.Name)"; Get-Content $_ | Select-Object -First 25 }
         env:
