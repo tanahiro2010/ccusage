@@ -330,12 +330,13 @@ fn walk_beside<R>(
 }
 
 type Probed = (PathBuf, bool, Option<Option<String>>);
+type VisitFiles<'a> = dyn FnMut(&mut dyn FnMut(PathBuf)) + 'a;
 
 // NOTE(2026-12-09): On WSL drvfs and 9P mounts each stale probe's open, read and close waits about a millisecond on the host, so probing thousands of stale files one after another takes seconds. Probes run on `workers` threads in batches and come back in walk order, but one worker stays the default because parallel probes were slower on native kernels in #2355.
 fn probe_files(
     threshold: i64,
     workers: usize,
-    files: &mut dyn FnMut(&mut dyn FnMut(PathBuf)),
+    files: &mut VisitFiles<'_>,
     probed: &mut dyn FnMut(Probed),
 ) {
     if workers <= 1 {
